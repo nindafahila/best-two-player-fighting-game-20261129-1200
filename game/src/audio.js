@@ -1,68 +1,73 @@
-// Synthesised sound effects: no audio files, every sound is an oscillator (and a little
-// filtered noise) built by the Web Audio API. Audio starts only after a user gesture, so the
-// context is created lazily on the first input.
-let ctx = null;
-let muted = false;
+'use strict';
+/* Ember Clash — synthesized sound effects (WebAudio, no audio files). */
 
-export function ensureAudio() {
-  if (ctx) { if (ctx.state === 'suspended') ctx.resume().catch(() => {}); return; }
-  try {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    ctx = new AC();
-  } catch { ctx = null; }
-}
+const ECAudio = {
+  ctx: null,
+  muted: false,
 
-export function toggleMute() { muted = !muted; return muted; }
-export function isMuted() { return muted; }
+  ensure() {
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended') void this.ctx.resume();
+      return;
+    }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+    } catch { /* audio unavailable: stay silent */ }
+  },
 
-function tone(freq, dur, type, vol, slideTo) {
-  if (!ctx || muted) return;
-  try {
-    const t0 = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
+  _tone(freq, dur, type, vol, slideTo) {
+    if (!this.ctx || this.muted) return;
+    const t0 = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = type || 'square';
     osc.frequency.setValueAtTime(freq, t0);
     if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
-    gain.gain.setValueAtTime(vol, t0);
-    gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    osc.connect(gain).connect(ctx.destination);
+    g.gain.setValueAtTime(vol || 0.12, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    osc.connect(g).connect(this.ctx.destination);
     osc.start(t0);
     osc.stop(t0 + dur + 0.02);
-  } catch { /* sound is decoration; never break the game */ }
-}
+  },
 
-function noise(dur, vol, filterFreq) {
-  if (!ctx || muted) return;
-  try {
-    const t0 = ctx.currentTime;
-    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  _noise(dur, vol, cutoff) {
+    if (!this.ctx || this.muted) return;
+    const t0 = this.ctx.currentTime;
+    const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
     const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = ctx.createBufferSource();
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.value = filterFreq;
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(vol, t0);
-    gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-    src.connect(filter).connect(gain).connect(ctx.destination);
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.value = cutoff || 1800;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(vol || 0.15, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(f).connect(g).connect(this.ctx.destination);
     src.start(t0);
-  } catch { /* sound is decoration */ }
-}
+  },
 
-/** Named effects the world fires: jab thud, heavy boom, guard clink, fireball, charge, KO gong. */
-export const sfx = {
-  jab() { noise(0.08, 0.5, 900); tone(180, 0.07, 'square', 0.18, 90); },
-  heavy() { noise(0.16, 0.7, 400); tone(120, 0.16, 'sine', 0.4, 45); },
-  block() { tone(1400, 0.06, 'square', 0.12, 900); noise(0.05, 0.25, 3000); },
-  jump() { tone(300, 0.12, 'sine', 0.08, 520); },
-  fireball() { noise(0.3, 0.4, 1200); tone(520, 0.28, 'sawtooth', 0.1, 180); },
-  charge() { noise(0.25, 0.5, 300); tone(90, 0.25, 'sawtooth', 0.22, 220); },
-  ko() { tone(196, 0.7, 'sine', 0.35, 98); tone(392, 0.5, 'triangle', 0.15, 392); noise(0.4, 0.3, 200); },
-  round() { tone(660, 0.1, 'square', 0.15); tone(880, 0.16, 'square', 0.15); },
-  select() { tone(740, 0.07, 'triangle', 0.18, 990); },
+  swing() { this._noise(0.09, 0.08, 2400); },
+  hit(heavy) {
+    this._noise(heavy ? 0.16 : 0.1, heavy ? 0.28 : 0.18, heavy ? 900 : 1400);
+    this._tone(heavy ? 90 : 140, heavy ? 0.16 : 0.09, 'triangle', 0.22, 55);
+  },
+  block() { this._tone(620, 0.07, 'square', 0.08, 420); this._noise(0.06, 0.1, 3200); },
+  jump() { this._tone(240, 0.12, 'sine', 0.1, 520); },
+  special() { this._tone(180, 0.3, 'sawtooth', 0.12, 980); this._noise(0.25, 0.1, 2600); },
+  ko() {
+    this._tone(220, 0.5, 'sawtooth', 0.16, 40);
+    this._noise(0.4, 0.22, 700);
+  },
+  select() { this._tone(660, 0.08, 'sine', 0.12, 880); },
+  chime() {
+    this._tone(880, 0.35, 'sine', 0.1);
+    this._tone(1318, 0.45, 'sine', 0.07);
+  },
+  bounce() { this._tone(300, 0.08, 'sine', 0.08, 180); },
+  round() { this._tone(523, 0.14, 'square', 0.1); this._tone(784, 0.22, 'square', 0.1); },
 };

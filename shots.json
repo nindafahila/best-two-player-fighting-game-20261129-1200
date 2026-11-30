@@ -1,6 +1,1 @@
-[
-  { "name": "1-start.jpg", "query": "?shot=start&seed=1" },
-  { "name": "2-play.jpg", "query": "?shot=play&seed=1" },
-  { "name": "3-special.jpg", "query": "?shot=special&seed=1" },
-  { "name": "4-ko.jpg", "query": "?shot=ko&seed=1" }
-]
+{"shots":[{"name":"start","seed":1},{"name":"play","seed":1},{"name":"special","seed":1},{"name":"ko","seed":1}]}

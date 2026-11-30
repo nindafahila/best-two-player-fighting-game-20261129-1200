@@ -1,175 +1,128 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between five screens: title, how to play, play, paused and match over. Mouse clicks land
-// on the buttons the renderer exposes; Enter/Space confirms, P pauses, M mutes.
-//
-// ?seed=N fixes the autopilot's pattern. ?shot=start|play|special|ko (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { RECORD_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_BLOCK, EVENT_HIT, EVENT_KO, EVENT_MATCH_END, EVENT_ROUND_END, EVENT_SPECIAL, startMatch, stepWorld, timeScale } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { ensureAudio, isMuted, sfx, toggleMute } from './audio.js';
-import { createRenderer, SCREEN_HOWTO, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+'use strict';
+/* Ember Clash — game loop, screens and wiring.
+   Screens: title -> howto -> fight <-> pause -> end. Shot mode (?shot=&seed=)
+   plays a deterministic autopilot and freezes at the shot's target frame. */
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+(function main() {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  ECInput.attach(canvas);
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+  const params = new URLSearchParams(window.location.search);
+  const shotName = params.get('shot');
+  const seed = parseInt(params.get('seed') || '1', 10) || 1;
+  const shotMode = shotName && ECShots.list.includes(shotName);
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-
-function readRecord() {
-  try {
-    return window.localStorage.getItem(RECORD_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-function saveRecord(value) {
-  try {
-    window.localStorage.setItem(RECORD_KEY, value);
-  } catch {
-    // Storage can be off (private windows): the record then lasts this visit only.
-  }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world, scene.screen, { record: readRecord() });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let lastScreen = SCREEN_TITLE;
-  let accumulator = 0;
+  let world = createWorld(seed);
+  let screen = 'title';
+  let shotFrozen = false;
+  let shotTarget = 0;
   let last = performance.now();
+  let acc = 0;
+  const STEP = 1000 / 60;
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+  const ui = { screen: 'title', mouse: ECInput.mouse };
+
+  function playEventSounds() {
+    for (const e of world.events) {
+      if (e.type === 'hit') ECAudio.hit(e.heavy);
+      else if (e.type === 'block') ECAudio.block();
+      else if (e.type === 'jump') ECAudio.jump();
+      else if (e.type === 'swing') ECAudio.swing();
+      else if (e.type === 'special') ECAudio.special();
+      else if (e.type === 'ko') ECAudio.ko();
+      else if (e.type === 'round') ECAudio.round();
+      else if (e.type === 'matchEnd') ECAudio.chime();
+    }
+  }
+
+  function registerScreenButtons() {
+    ECInput.clearButtons();
+    if (screen === 'title') {
+      ECInput.registerButton('start', ECButtons.start.x, ECButtons.start.y, ECButtons.start.w, ECButtons.start.h, startFight);
+      ECInput.registerButton('howto', ECButtons.howto.x, ECButtons.howto.y, ECButtons.howto.w, ECButtons.howto.h, () => setScreen('howto'));
+    } else if (screen === 'howto') {
+      ECInput.registerButton('back', ECButtons.back.x, ECButtons.back.y, ECButtons.back.w, ECButtons.back.h, () => setScreen('title'));
+    } else if (screen === 'pause') {
+      ECInput.registerButton('resume', ECButtons.resume.x, ECButtons.resume.y, ECButtons.resume.w, ECButtons.resume.h, () => setScreen('fight'));
+      ECInput.registerButton('quit', ECButtons.quit.x, ECButtons.quit.y, ECButtons.quit.w, ECButtons.quit.h, () => { world = createWorld(seed); setScreen('title'); });
+    } else if (screen === 'end') {
+      ECInput.registerButton('rematch', ECButtons.rematch.x, ECButtons.rematch.y, ECButtons.rematch.w, ECButtons.rematch.h, startFight);
+      ECInput.registerButton('title', ECButtons.title.x, ECButtons.title.y, ECButtons.title.w, ECButtons.title.h, () => { world = createWorld(seed); setScreen('title'); });
+    }
+  }
+
+  function setScreen(next) {
+    screen = next;
+    ui.screen = next;
+    registerScreenButtons();
   }
 
   function startFight() {
-    ensureAudio();
-    startMatch(world);
-    screen = SCREEN_PLAY;
-    announce('Round 1. Fight!');
-    sfx.round();
+    ECAudio.ensure();
+    ECAudio.select();
+    world = createWorld(seed);
+    setScreen('fight');
   }
 
-  function clickButton(click) {
-    if (!click) return false;
-    for (const b of renderer.buttons) {
-      if (click.x >= b.x && click.x <= b.x + b.w && click.y >= b.y && click.y <= b.y + b.h) {
-        if (b.id === 'start' || b.id === 'rematch') startFight();
-        else if (b.id === 'howto') { lastScreen = screen; screen = SCREEN_HOWTO; }
-        else if (b.id === 'back') screen = lastScreen;
-        else if (b.id === 'resume') screen = SCREEN_PLAY;
-        ensureAudio();
-        sfx.select();
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    const click = input.takeClick();
-    if (click) {
-      // Clicking a button handles it; clicking elsewhere on the title or match-end also starts.
-      const handled = clickButton(click);
-      if (!handled && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startFight();
+  function stepOnce() {
+    if (shotMode) {
+      const s = ECShots.inputs(world, shotName);
+      ecStepWorld(world, s.p1, s.p2);
+      if (world.frame >= shotTarget) shotFrozen = true;
       return;
     }
-    if (actions & ACTION_CONFIRM) {
-      ensureAudio();
-      if (screen === SCREEN_TITLE || screen === SCREEN_OVER) startFight();
-      else if (screen === SCREEN_HOWTO) screen = lastScreen;
-      else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
-    }
-    if (actions & ACTION_PAUSE) {
-      if (screen === SCREEN_PLAY) { screen = SCREEN_PAUSED; announce('Paused.'); }
-      else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
-    }
-  }
-
-  function step() {
-    const events = stepWorld(world, input.p1(), input.p2());
-    if (events & EVENT_HIT) sfx.jab();
-    if (events & EVENT_BLOCK) sfx.block();
-    if (events & EVENT_SPECIAL) {
-      const charging = world.fighters.some((f) => f.state === 'charge');
-      if (charging) sfx.charge(); else sfx.fireball();
-    }
-    if (events & EVENT_KO) { sfx.ko(); announce(world.banner ? world.banner.sub : 'Knockout!'); }
-    if (events & EVENT_ROUND_END) {
-      const w = world.matchWinner;
-      if (w >= 0) {
-        screen = SCREEN_OVER;
-        const rec = `KIRA ${world.fighters[0].roundsWon} — ${world.fighters[1].roundsWon} BRAM · ${world.fighters[w].def.name} leads the record`;
-        saveRecord(rec);
-      }
-    }
-    if (events & EVENT_MATCH_END) announce(`${world.fighters[world.matchWinner].def.name} wins the match!`);
+    const p1 = ECInput.pad(1);
+    const p2 = ECInput.pad(2);
+    ecStepWorld(world, p1, p2);
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME) * timeScale(world);
+    const dt = Math.min(100, now - last);
     last = now;
-    handleActions();
-    if (screen === SCREEN_PLAY) {
-      while (accumulator >= STEP) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-      if (screen === SCREEN_TITLE) {
-        // The title's fighters idle: advance their animation clock only.
-        stepWorld(world, { move: 0, jump: false, block: false, jab: false, heavy: false, special: false },
-          { move: 0, jump: false, block: false, jab: false, heavy: false, special: false });
-      }
+
+    // Global keys.
+    if (ECInput.mutePressed()) ECAudio.muted = !ECAudio.muted;
+    if (ECInput.pausePressed() && (screen === 'fight' || screen === 'pause')) {
+      setScreen(screen === 'fight' ? 'pause' : 'fight');
     }
-    renderer.draw(world, screen, { record: readRecord() });
+    if (screen === 'title' && ECInput.confirmPressed()) startFight();
+    if (screen === 'end' && ECInput.confirmPressed()) startFight();
+
+    ECInput.pumpButtons();
+
+    // Fixed-step simulation.
+    if (screen === 'fight' && !shotFrozen) {
+      acc += dt;
+      let n = 0;
+      while (acc >= STEP && n < 5) {
+        stepOnce();
+        playEventSounds();
+        acc -= STEP;
+        n += 1;
+        if (world.phase === 'matchEnd') { setScreen('end'); break; }
+      }
+      if (n === 5) acc = 0;
+    }
+
+    if (world.bannerT !== undefined) world.bannerT += 1;
+    ECRender.renderFrame(ctx, world, ui);
+    ECInput.endFrame();
   }
 
-  // Leaving the tab pauses a running game rather than letting the clock run unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
+  // Shot mode: title shot shows the title screen; the rest auto-play.
+  if (shotMode) {
+    shotTarget = ECShots.target(shotName);
+    if (shotName === 'start') {
+      setScreen('title');
+    } else {
+      ECShots.setup(world, shotName);
+      setScreen('fight');
     }
-  });
-  // M mutes; it is read here, not in input.js, because it is a page-level toggle.
-  window.addEventListener('keydown', (event) => {
-    if (event.code === 'KeyM') {
-      const muted = toggleMute();
-      announce(muted ? 'Muted.' : 'Sound on.');
-    }
-  });
+  } else {
+    setScreen('title');
+  }
 
-  announce('Ember Clash. Two players, one courtyard. Press Enter or click Start.');
   requestAnimationFrame(frame);
-}
-
-if (shot) runShot(shot);
-else runGame();
+})();
